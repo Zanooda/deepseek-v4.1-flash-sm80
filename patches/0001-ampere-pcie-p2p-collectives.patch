@@ -1,0 +1,237 @@
+--- a/vllm/envs.py
++++ b/vllm/envs.py
+@@ -49,6 +49,12 @@
+     VLLM_TRACE_FUNCTION: int = 0
+     VLLM_USE_FLASHINFER_SAMPLER: bool = True
+     VLLM_PP_LAYER_PARTITION: str | None = None
++    VLLM_DSV41_PCIE_P2P: bool = False
++    VLLM_DSV41_ENGRAM_STREAM_LOAD: bool = True
++    VLLM_DSV41_ENGRAM_GPU_LAYERS: str | None = None
++    VLLM_DSV41_SPREAD_DECODE: str | None = None
++    VLLM_DSV41_SPREAD_ADAPTIVE: bool = True
++    VLLM_DSV41_MIXED_PREFILL_TOKENS: int = 0
+     VLLM_CPU_KVCACHE_SPACE: int | None = None
+     VLLM_CPU_OMP_THREADS_BIND: str = "auto"
+     VLLM_CPU_NUM_OF_RESERVED_CPU: int | None = None
+@@ -907,6 +913,38 @@
+     ),
+     # Pipeline stage partition strategy
+     "VLLM_PP_LAYER_PARTITION": lambda: os.getenv("VLLM_PP_LAYER_PARTITION", None),
++    # Opt-in SM80 CuTe peer-mapped collectives (AmpereAllReduce / AmpereAllGather)
++    # over PCIe BAR1 P2P when NVML reports no NVLink. Startup checks peer access
++    # and verifies real peer-mapped content across every TP rank.
++    "VLLM_DSV41_PCIE_P2P": lambda: (
++        os.getenv("VLLM_DSV41_PCIE_P2P", "0").strip().lower() in ("1", "true", "yes")
++    ),
++    # Stream only each rank's Engram TP shard directly from local safetensors
++    # shards to avoid materializing ~98 GiB full-table host transients per rank.
++    "VLLM_DSV41_ENGRAM_STREAM_LOAD": lambda: (
++        os.getenv("VLLM_DSV41_ENGRAM_STREAM_LOAD", "1").strip().lower()
++        in ("1", "true", "yes")
++    ),
++    # Optional comma-separated DeepSeek-V4.1 layer IDs whose Engram table should
++    # reside on GPU even when engram_config.cpu_offload is True (e.g. "1").
++    "VLLM_DSV41_ENGRAM_GPU_LAYERS": lambda: os.getenv(
++        "VLLM_DSV41_ENGRAM_GPU_LAYERS", None
++    ),
++    # Fair LRU decode admission cap per scheduler step for PP ring spreading.
++    # Integer N caps decodes per step; "auto" uses 8 (adaptive per PP stage).
++    "VLLM_DSV41_SPREAD_DECODE": lambda: os.getenv("VLLM_DSV41_SPREAD_DECODE", None),
++    # When true (default), VLLM_DSV41_SPREAD_DECODE adapts slot count down to
++    # ceil(C / pp_size) for 1 < C <= slots * pp_size so mid-concurrency (e.g.
++    # C=8 at PP=2) fills every pipeline stage instead of running as 1 batch.
++    "VLLM_DSV41_SPREAD_ADAPTIVE": lambda: (
++        os.getenv("VLLM_DSV41_SPREAD_ADAPTIVE", "1").strip().lower()
++        in ("1", "true", "yes")
++    ),
++    # Cap total scheduled tokens on mixed text prefill+decode steps once
++    # foreground generation is live, protecting decode responsiveness.
++    "VLLM_DSV41_MIXED_PREFILL_TOKENS": lambda: max(
++        0, int(os.getenv("VLLM_DSV41_MIXED_PREFILL_TOKENS", "0"))
++    ),
+     # (CPU backend only) CPU key-value cache space.
+     # default is None and will be set as 4 GB
+     "VLLM_CPU_KVCACHE_SPACE": lambda: (
+--- a/vllm/models/deepseek_v41/nvidia/ops/mhc.py
++++ b/vllm/models/deepseek_v41/nvidia/ops/mhc.py
+@@ -372,12 +372,45 @@
+     )
+ 
+ 
++def ampere_pcie_p2p_tp_ready() -> bool:
++    """Whether the current TP group opted into SM80 CuTe collectives over
++    single-node PCIe BAR1 P2P and every rank confirms CUDA peer access to all
++    peers in the group."""
++    import torch.distributed as dist
++
++    import vllm.envs as envs
++    from vllm.distributed.parallel_state import in_the_same_node_as
++
++    if not envs.VLLM_DSV41_PCIE_P2P:
++        return False
++    group = get_tp_group()
++    if group.world_size not in (2, 4, 8):
++        return False
++    if not all(in_the_same_node_as(group.cpu_group, source_rank=0)):
++        return False
++    device = group.device
++    device_ids: list[int | None] = [None] * group.world_size
++    dist.all_gather_object(device_ids, device.index, group=group.cpu_group)
++    if any(dev is None for dev in device_ids) or len(set(device_ids)) != len(
++        device_ids
++    ):
++        return False
++    peers_ok = all(
++        peer == device.index or torch.cuda.can_device_access_peer(device.index, peer)
++        for peer in device_ids
++        if peer is not None
++    )
++    status = torch.tensor(int(peers_ok), dtype=torch.int32)
++    dist.all_reduce(status, op=dist.ReduceOp.MIN, group=group.cpu_group)
++    return bool(status.item())
++
++
+ def supports_ampere_all_reduce(vllm_config: VllmConfig) -> bool:
+     """Whether the SM80 mHC boundaries take the TP all-reduce with their own
+     kernel (`AmpereAllReduce`, a two-shot all-reduce that stores through
+     peer mappings): on SM80, which has no NVLink multicast, at TP 2, 4 or 8
+-    where vLLM's custom all-reduce runs, so the GPUs are fully connected
+-    with peer access."""
++    where vLLM's custom all-reduce runs, or when explicitly opted in via
++    ``VLLM_DSV41_PCIE_P2P=1`` on a peer-accessible single-node PCIe group."""
+     parallel = vllm_config.parallel_config
+     config = vllm_config.model_config.hf_config
+     tp_size = parallel.tensor_parallel_size
+@@ -389,7 +422,9 @@
+     ):
+         return False
+     comm = cast("CudaCommunicator", get_tp_group().device_communicator).ca_comm
+-    return comm is not None and not comm.disabled and comm.fully_connected
++    if comm is not None and not comm.disabled and comm.fully_connected:
++        return True
++    return ampere_pcie_p2p_tp_ready()
+ 
+ 
+ def init_ampere_all_reduce(vllm_config: VllmConfig) -> None:
+@@ -397,19 +432,43 @@
+     so every rank must call it, and only when `supports_ampere_all_reduce`
+     holds."""
+     global _ampere_all_reduce
++    import torch.distributed as dist
++
++    import vllm.envs as envs
++
+     from ..specialized_decode.ampere.all_reduce import AmpereAllReduce
+ 
+     group = get_tp_group()
+     config = vllm_config.model_config.hf_config
+-    _ampere_all_reduce = AmpereAllReduce(
++    reducer = AmpereAllReduce(
+         group.device_group,
+         config.hidden_size,
+         group.device,
+         top_k=config.num_experts_per_tok,
+     )
++    if envs.VLLM_DSV41_PCIE_P2P:
++        # Verify real peer-mapped content through symmetric memory; reported
++        # peer-access capability alone is insufficient on modified PCIe/BAR1.
++        expected = float(group.world_size * (group.world_size + 1) // 2)
++        probe = torch.full(
++            (8, config.hidden_size),
++            float(group.rank_in_group + 1),
++            dtype=torch.bfloat16,
++            device=group.device,
++        )
++        actual = reducer(probe)
++        ok = torch.equal(actual, torch.full_like(actual, expected))
++        status = torch.tensor(int(ok), dtype=torch.int32)
++        dist.all_reduce(status, op=dist.ReduceOp.MIN, group=group.cpu_group)
++        if not status.item():
++            raise RuntimeError(
++                "VLLM_DSV41_PCIE_P2P: AmpereAllReduce peer-mapped content check failed"
++            )
++    _ampere_all_reduce = reducer
+     logger.info_once(
+-        "DSV4.1 mHC: CuTe DSL two-shot Lamport all-reduce for up to %d tokens.",
++        "DSV4.1 mHC: CuTe DSL two-shot Lamport all-reduce for up to %d tokens%s.",
+         _ampere_all_reduce.capacity,
++        " (PCIe P2P content-verified)" if envs.VLLM_DSV41_PCIE_P2P else "",
+     )
+ 
+ 
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/columns.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/columns.py
+@@ -51,7 +51,8 @@
+ def supports_column_gathers(vllm_config: VllmConfig) -> bool:
+     """Whether the model gathers its logits and Engram columns with the
+     Lamport kernel: on SM80 and SM90 at TP 2, 4 or 8 where vLLM's custom
+-    all-reduce runs, so the GPUs are fully connected with peer access.
++    all-reduce runs, or when explicitly opted in via ``VLLM_DSV41_PCIE_P2P=1``
++    on SM80 with verified single-node PCIe peer access.
+     Collective decisions follow from it, so it holds on every rank or none."""
+     if vllm_config.parallel_config.tensor_parallel_size not in (2, 4, 8) or not (
+         current_platform.is_device_capability(80)
+@@ -59,7 +60,13 @@
+     ):
+         return False
+     comm = cast("CudaCommunicator", get_tp_group().device_communicator).ca_comm
+-    return comm is not None and not comm.disabled and comm.fully_connected
++    if comm is not None and not comm.disabled and comm.fully_connected:
++        return True
++    if current_platform.is_device_capability(80):
++        from ...ops.mhc import ampere_pcie_p2p_tp_ready
++
++        return ampere_pcie_p2p_tp_ready()
++    return False
+ 
+ 
+ def column_gathers_ready() -> bool:
+@@ -74,12 +81,47 @@
+     `MAX_ROWS` rows a call; sizes that are not whole 16-byte fragments
+     keep the TP group's all-gather. Collective over the TP group: every rank
+     calls it with the same sizes."""
++    import torch.distributed as dist
++
++    import vllm.envs as envs
++
+     group = get_tp_group()
++    verified_this_call = False
+     for size in row_bytes:
+         if size % FRAGMENT_BYTES == 0 and size not in _gathers:
+-            _gathers[size] = AmpereAllGather(
++            gather = AmpereAllGather(
+                 group.device_group, size, MAX_ROWS, group.device, side_by_side=True
+             )
++            if envs.VLLM_DSV41_PCIE_P2P and not verified_this_call:
++                cols = size // 2  # BF16 elements per rank
++                probe = torch.full(
++                    (4, cols),
++                    float(group.rank_in_group + 1),
++                    dtype=torch.bfloat16,
++                    device=group.device,
++                )
++                actual = gather.gather_columns(probe)
++                ok = actual is not None and all(
++                    torch.equal(
++                        actual[:, r * cols : (r + 1) * cols],
++                        torch.full(
++                            (4, cols),
++                            float(r + 1),
++                            dtype=torch.bfloat16,
++                            device=group.device,
++                        ),
++                    )
++                    for r in range(group.world_size)
++                )
++                status = torch.tensor(int(ok), dtype=torch.int32)
++                dist.all_reduce(status, op=dist.ReduceOp.MIN, group=group.cpu_group)
++                if not status.item():
++                    raise RuntimeError(
++                        "VLLM_DSV41_PCIE_P2P: AmpereAllGather peer-mapped content "
++                        f"check failed for row_bytes={size}"
++                    )
++                verified_this_call = True
++            _gathers[size] = gather
+ 
+ 
+ def all_gather_columns(x: torch.Tensor) -> torch.Tensor:

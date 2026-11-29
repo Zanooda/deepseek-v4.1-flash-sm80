@@ -1,0 +1,124 @@
+--- a/vllm/models/deepseek_v41/nvidia/model.py
++++ b/vllm/models/deepseek_v41/nvidia/model.py
+@@ -813,6 +813,24 @@
+ 
+ 
+ class DeepseekV4Model(nn.Module, EagleModelMixin):
++    # DSpark aux hidden states (layers 37..39 on V4.1) live on the last PP stage
++    # when that stage has at least 4 layers (e.g. 20,20), requiring no cross-stage
++    # aux tensor relay.
++    supports_aux_hidden_states_over_pp = True
++
++    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
++        if (
++            self.parallel_config.pipeline_parallel_size > 1
++            and get_pp_group().is_last_rank
++            and any(layer_id <= self.start_layer for layer_id in layers)
++        ):
++            raise ValueError(
++                f"DSpark aux layers {layers} must reside on the last PP stage "
++                f"(layers {self.start_layer + 1}..{self.end_layer}); "
++                "give the last PP stage at least 4 layers."
++            )
++        super().set_aux_hidden_state_layers(layers)
++
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+         super().__init__()
+ 
+--- a/vllm/models/deepseek_v41/nvidia/dspark.py
++++ b/vllm/models/deepseek_v41/nvidia/dspark.py
+@@ -114,10 +114,12 @@
+             or 3
+         )
+ 
+-        # Shared with the target (aliased by the speculator's loading utility).
++        # Shared with the target (aliased by the speculator's loading utility),
++        # or loaded directly from checkpoint on the last PP rank when PP > 1.
+         self.embed_tokens = VocabParallelEmbedding(
+             config.vocab_size,
+             config.hidden_size,
++            reduce_results=not ampere_all_reduce_ready(),
+             prefix=maybe_prefix(prefix, "embed_tokens"),
+         )
+ 
+--- a/vllm/v1/worker/gpu/spec_decode/dspark/utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/dspark/utils.py
+@@ -75,6 +75,63 @@
+     )
+ 
+ 
++def _load_checkpoint_embed_into_draft(
++    vllm_config: VllmConfig, draft_embed: nn.Module
++) -> None:
++    """Load target token embedding from checkpoint shards into ``draft_embed``
++    using its TP-aware ``weight_loader`` when PP > 1 leaves ``PPMissingLayer``
++    on the last stage."""
++    import json
++    import os
++
++    from safetensors import safe_open
++
++    model_path = (
++        vllm_config.model_config.model_weights or vllm_config.model_config.model
++    )
++    index_path = os.path.join(model_path, "model.safetensors.index.json")
++    candidates = ("embed.weight", "model.embed_tokens.weight")
++    shard_path: str | None = None
++    tensor_name: str | None = None
++    if os.path.isfile(index_path):
++        with open(index_path, encoding="utf-8") as f:
++            weight_map = json.load(f)["weight_map"]
++        for cand in candidates:
++            if cand in weight_map:
++                shard_path = os.path.join(model_path, weight_map[cand])
++                tensor_name = cand
++                break
++    else:
++        single = os.path.join(model_path, "model.safetensors")
++        if os.path.isfile(single):
++            with safe_open(single, framework="pt") as f:
++                keys = set(f.keys())
++            for cand in candidates:
++                if cand in keys:
++                    shard_path = single
++                    tensor_name = cand
++                    break
++    if shard_path is None or tensor_name is None:
++        raise RuntimeError(
++            f"Could not find target token embedding {candidates} under {model_path!r} "
++            "for DSpark on a non-first PP rank."
++        )
++    with safe_open(shard_path, framework="pt") as f:
++        loaded_weight = f.get_tensor(tensor_name)
++    weight_param = draft_embed.weight
++    weight_loader = getattr(weight_param, "weight_loader", None)
++    if weight_loader is not None:
++        weight_loader(weight_param, loaded_weight)
++    else:
++        weight_param.data.copy_(loaded_weight)
++    logger.info(
++        "DSpark PP: loaded TP-sharded %s (%s) from %s into draft embed_tokens",
++        tensor_name,
++        tuple(weight_param.shape),
++        os.path.basename(shard_path),
++    )
++
++
+ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
+     speculative_config = vllm_config.speculative_config
+     assert speculative_config is not None
+@@ -140,7 +197,13 @@
+     target_vocab_size = vllm_config.model_config.get_vocab_size()
+ 
+     if draft_model_config.get_vocab_size() <= target_vocab_size:
+-        maybe_share_target_embed(draft_model, draft_inner, target_inner)
++        from vllm.model_executor.models.utils import PPMissingLayer
++
++        target_embed = getattr(target_inner, "embed_tokens", None)
++        if isinstance(target_embed, PPMissingLayer):
++            _load_checkpoint_embed_into_draft(vllm_config, draft_inner.embed_tokens)
++        else:
++            maybe_share_target_embed(draft_model, draft_inner, target_inner)
+ 
+     draft_output_vocab_size = (
+         getattr(draft_model_config.hf_config, "draft_vocab_size", None)

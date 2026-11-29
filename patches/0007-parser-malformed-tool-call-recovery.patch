@@ -1,0 +1,611 @@
+# Patch 0007: DeepSeek-V4 / V4.1 malformed tool-call recovery parser fixes
+# Rebased onto vllm/vllm-openai:nightly-87d2ad0e (consolidating v41 parser
+# recovery patches: provisional recovery gating, invoke-end commit, trailing
+# content preservation, DROP_TERMINAL ordering, near-miss V4.1 wrappers,
+# hybrid XML/DSML & fused-parameter healing, and headless tool inference).
+
+--- a/vllm/parser/deepseek_v4.py
++++ b/vllm/parser/deepseek_v4.py
+@@ -33,7 +33,7 @@
+     ParserState,
+     Transition,
+ )
+-from vllm.tool_parsers.utils import find_tool_properties
++from vllm.tool_parsers.utils import find_tool_name, find_tool_properties
+ 
+ if TYPE_CHECKING:
+     from vllm.tokenizers import TokenizerLike
+@@ -277,9 +277,19 @@
+                 ParserState.TOOL_NAME,
+                 (EventType.TOOL_CALL_START,),
+             ),
++            # DeepSeek V4/V4.1 can intermittently omit or corrupt the outer
++            # DSML wrapper while still emitting a complete invoke. Hold this
++            # recovery path until the function name is complete and verify that
++            # the request actually declared it.
++            (ParserState.REASONING, "INVOKE_PREFIX"): Transition(
++                ParserState.TOOL_NAME,
++                (EventType.REASONING_END, EventType.TOOL_CALL_START),
++                provisional_tool_call=True,
++            ),
+             (ParserState.CONTENT, "INVOKE_PREFIX"): Transition(
+                 ParserState.TOOL_NAME,
+                 (EventType.TOOL_CALL_START,),
++                provisional_tool_call=True,
+             ),
+             (ParserState.TOOL_NAME, "INVOKE_NAME_END"): Transition(
+                 ParserState.TOOL_ARGS,
+@@ -288,6 +298,7 @@
+             (ParserState.TOOL_ARGS, "INVOKE_END"): Transition(
+                 ParserState.TOOL_BETWEEN,
+                 (EventType.TOOL_CALL_END,),
++                commit_provisional_tool_call=True,
+             ),
+             (ParserState.TOOL_ARGS, "TOOL_END"): Transition(
+                 ParserState.TOOL_BETWEEN,
+@@ -346,6 +357,22 @@
+             **kwargs,
+         )
+         self._arg_converter = self._convert_args
++        self._recovery_request_tools: list[Tool] = list(tools or [])
++        self._recovery_suppressed = False
++        self._engine.recovery_tool_name_validator = self._can_recover_tool_name
++
++    def _check_skip_tool_parsing(self, request) -> None:
++        super()._check_skip_tool_parsing(request)
++        self._recovery_request_tools = list(getattr(request, "tools", None) or [])
++        self._recovery_suppressed = getattr(request, "tool_choice", None) == "none"
++
++    def _can_recover_tool_name(self, name: str) -> bool:
++        return bool(
++            name
++            and self._recovery_request_tools
++            and not self._recovery_suppressed
++            and find_tool_name(self._recovery_request_tools, name)
++        )
+ 
+     def _convert_args(self, raw_args: str, partial: bool) -> str:
+         converter = self.parser_engine_config.arg_converter
+--- a/vllm/parser/deepseek_v41.py
++++ b/vllm/parser/deepseek_v41.py
+@@ -3,23 +3,46 @@
+ """DeepSeek V4.1 reasoning and spaced DSML tool calls."""
+ 
+ import functools
++import json
+ from dataclasses import replace
++
++import regex as re
+ 
+ from vllm.parser.deepseek_v4 import (
+     DeepSeekV4Parser,
+     _dsml_arg_converter,
+     _dsml_arg_value_extender,
+     _param_patterns,
++    _unwrap_wrapper_args,
+     deepseek_v4_config,
+ )
+ from vllm.parser.engine.parser_engine_config import ParserEngineConfig
++from vllm.tool_parsers.utils import find_tool_properties
+ 
+ DSML_TOOL_START = "<｜DSML｜ calls>"
+-# V4's ``tool_calls`` wrapper name with V4.1's spacing (#62051).
+-DSML_TOOL_START_VARIANTS: tuple[str, ...] = ("<｜DSML｜ tool_calls>",)
++# V4's ``tool_calls`` wrapper name with V4.1's spacing (#62051), plus near-miss
++# spellings observed near the context limit.
++DSML_TOOL_START_VARIANTS: tuple[str, ...] = (
++    "<｜DSML｜ tool_calls>",
++    "<｜DSML｜calls>",
++    "<｜DSML｜_calls>",
++)
+ DSML_TOOL_END = "</｜DSML｜ calls>"
++DSML_TOOL_END_VARIANTS: tuple[str, ...] = (
++    "</｜DSML｜calls>",
++    "</｜DSML｜_calls>",
++    "</calls>",
++    "</function_calls>",
++)
+ DSML_INVOKE_PREFIX = '<｜DSML｜ invoke name="'
++# Hybrid Anthropic-XML and fused-parameter openers; gated by provisional
++# recovery + declared tool-name validation / parameter-based headless inference.
++DSML_INVOKE_PREFIX_VARIANTS: tuple[str, ...] = (
++    '<invoke name="',
++    '<parameter name="',
++)
+ DSML_INVOKE_END = "</｜DSML｜ invoke>"
++DSML_INVOKE_END_VARIANTS: tuple[str, ...] = ("</invoke>",)
+ DSML_PARAM_START = "<｜DSML｜ parameter"
+ DSML_PARAM_CLOSE = "</｜DSML｜ parameter>"
+ # Turn markers, so a prompt-closed reasoning block is only honored in the
+@@ -27,6 +50,163 @@
+ DEEPSEEK_TURN_BOUNDARY_TOKENS = frozenset({"<｜User｜>", "<｜Assistant｜>"})
+ 
+ _PARAM_RE, _PARTIAL_PARAM_RE = _param_patterns(DSML_PARAM_START, DSML_PARAM_CLOSE)
++
++# Tolerant parameter matchers used only on a call that already tripped the
++# hybrid-idiom detector. They accept a DSML, plain, or mixed open/close and an
++# optional ``string="…"`` type hint (plain tags omit it).
++_HEAL_OPEN = re.compile(
++    r'<(?:｜DSML｜ )?parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?\s*>',
++    re.DOTALL,
++)
++_HEAL_CLOSE = re.compile(r"</(?:｜DSML｜ )?parameter>")
++_HEAL_INVOKE_CLOSE = re.compile(r"</(?:｜DSML｜ )?(?:invoke|calls|function_calls)>")
++# A plain (non-DSML) ``<parameter …>``/``<invoke …>`` open is the signature of
++# the hybrid idiom. The negative lookahead keeps a well-formed DSML open
++# (``<｜DSML｜ parameter …>``) from matching.
++_HEAL_PLAIN_OPEN = re.compile(r'<(?!｜DSML｜ )(?:parameter|invoke)\s+name="')
++
++
++def _needs_heal(raw_args: str) -> bool:
++    """Does this argument blob carry the plain/hybrid tool-call idiom?
++
++    Well-formed DSML arguments never match, so a correct call keeps the exact
++    existing conversion path.
++    """
++    if _HEAL_PLAIN_OPEN.search(raw_args):
++        return True
++    # A leading value with no open before its close is the fused-invoke case
++    # (``<parameter name="bash">COMMAND</…parameter>``): the opener was
++    # consumed as the tool name, leaving the command as a bare leading value.
++    first_open = _HEAL_OPEN.search(raw_args)
++    first_close = _HEAL_CLOSE.search(raw_args)
++    if (
++        first_close is not None
++        and (first_open is None or first_close.start() < first_open.start())
++        and raw_args[: first_close.start()].strip()
++    ):
++        return True
++    return False
++
++
++def _iter_tool_meta(tools):
++    """Yield ``(name, properties, required)`` for each tool, across shapes."""
++    for tool in tools or []:
++        if isinstance(tool, dict):
++            fn = tool.get("function") or tool
++            tname = fn.get("name")
++            params = fn.get("parameters")
++        else:
++            fn = getattr(tool, "function", None)
++            if fn is not None:
++                tname = getattr(fn, "name", None)
++                params = getattr(fn, "parameters", None)
++            else:
++                tname = getattr(tool, "name", None)
++                params = getattr(tool, "parameters", None)
++        if not tname or not isinstance(params, dict):
++            continue
++        yield tname, (params.get("properties") or {}), list(params.get("required") or [])
++
++
++def _infer_tool_from_params(raw_args: str, tools) -> str | None:
++    """Infer the tool of a headless call from its parameter names.
++
++    The model sometimes drops the invoke opener and the tool name entirely and
++    emits only ``<parameter …>`` tags. Return the single declared tool whose
++    properties cover every parsed parameter name, or None when nothing matches
++    uniquely.
++    """
++    names = {m.group(1) for m in _HEAL_OPEN.finditer(raw_args)}
++    if not names:
++        return None
++    candidates = [
++        tname
++        for tname, props, _required in _iter_tool_meta(tools)
++        if props and names <= set(props)
++    ]
++    if len(candidates) == 1:
++        return candidates[0]
++    return None
++
++
++def _tool_parameters(tools, name: str | None):
++    """Return ``(properties, required)`` for ``name`` across tool shapes."""
++    props = (find_tool_properties(tools, name) or {}) if name else {}
++    required: list = []
++    if name:
++        for tname, _props, req in _iter_tool_meta(tools):
++            if tname == name:
++                required = req
++                break
++    return props, required
++
++
++def _primary_param(props: dict, required: list) -> str | None:
++    """The parameter a bare leading value belongs to (the fused-invoke case)."""
++    for n in required:
++        p = props.get(n)
++        if isinstance(p, dict) and p.get("type") in (None, "string"):
++            return n
++    for n in required:
++        if n in props:
++            return n
++    for n, p in props.items():
++        if isinstance(p, dict) and p.get("type") == "string":
++            return n
++    if props:
++        return next(iter(props))
++    return required[0] if required else None
++
++
++def _healed_value(name: str, is_str: str | None, value: str, props: dict):
++    if is_str == "true":
++        return value
++    if is_str == "false":
++        try:
++            return json.loads(value)
++        except (json.JSONDecodeError, ValueError):
++            return value
++    # Plain tag with no type hint: trust the schema, else parse heuristically.
++    prop = props.get(name) if isinstance(props, dict) else None
++    if isinstance(prop, dict) and prop.get("type") == "string":
++        return value
++    try:
++        return json.loads(value)
++    except (json.JSONDecodeError, ValueError):
++        return value
++
++
++def _heal_v41_params(raw_args: str, tools, func_name: str | None) -> str:
++    """Parse a DSML/plain/hybrid argument blob into a JSON object string."""
++    props, required = _tool_parameters(tools, func_name)
++    params: dict[str, object] = {}
++
++    opens = list(_HEAL_OPEN.finditer(raw_args))
++    closes = list(_HEAL_CLOSE.finditer(raw_args))
++    open_starts = [m.start() for m in opens]
++    close_starts = [m.start() for m in closes]
++
++    first_open = open_starts[0] if open_starts else len(raw_args)
++    lead_close = next((s for s in close_starts if s < first_open), None)
++    if lead_close is not None:
++        lead = raw_args[:lead_close].strip()
++        if lead:
++            primary = _primary_param(props, required)
++            if primary:
++                params[primary] = _healed_value(primary, None, lead, props)
++
++    for m in opens:
++        name, is_str = m.group(1), m.group(2)
++        vstart = m.end()
++        ends = [s for s in close_starts if s >= vstart]
++        ends += [s for s in open_starts if s > m.start()]
++        ic = _HEAL_INVOKE_CLOSE.search(raw_args, vstart)
++        if ic:
++            ends.append(ic.start())
++        vend = min(ends) if ends else len(raw_args)
++        params[name] = _healed_value(name, is_str, raw_args[vstart:vend], props)
++
++    return json.dumps(params, ensure_ascii=False)
+ 
+ 
+ @functools.cache
+@@ -47,9 +227,12 @@
+         terminals={
+             **config.terminals,
+             **terminal_overrides,
+-            # terminal_overrides keeps a single TOOL_START spelling because
+-            # token_id_terminals below reuses it; add the variants only here.
++            # terminal_overrides keeps canonical single-token spellings for
++            # token_id_terminals; add lenient/hybrid text variants only here.
+             "TOOL_START": (DSML_TOOL_START, *DSML_TOOL_START_VARIANTS),
++            "TOOL_END": (DSML_TOOL_END, *DSML_TOOL_END_VARIANTS),
++            "INVOKE_PREFIX": (DSML_INVOKE_PREFIX, *DSML_INVOKE_PREFIX_VARIANTS),
++            "INVOKE_END": (DSML_INVOKE_END, *DSML_INVOKE_END_VARIANTS),
+         },
+         token_id_terminals={
+             key: terminal_overrides.get(key, value)
+@@ -73,3 +256,36 @@
+ 
+ class DeepSeekV41Parser(DeepSeekV4Parser):
+     parser_config = staticmethod(deepseek_v41_config)
++
++    def __init__(self, tokenizer, tools=None, **kwargs) -> None:
++        super().__init__(tokenizer, tools, **kwargs)
++        # Recover headless tool calls: blocks the model emits with no invoke
++        # opener and no tool name, only parameters. The tool is inferred from
++        # the parameters, checked at commit so an unidentifiable block is
++        # restored as text, and set as the call's name by _try_extract_name.
++        self._engine.recovery_headless_enabled = True
++        self._engine.recovery_headless_tool_inferrer = self._infer_headless_tool
++
++    def _infer_headless_tool(self, raw_args: str) -> str | None:
++        if self._recovery_suppressed or not self._recovery_request_tools:
++            return None
++        return _infer_tool_from_params(raw_args, self._recovery_request_tools)
++
++    def _try_extract_name(self, idx: int) -> str | None:
++        name = super()._try_extract_name(idx)
++        if name:
++            return name
++        return self._infer_headless_tool(self._tool_slots[idx].args)
++
++    def _convert_args(self, raw_args: str, partial: bool) -> str:
++        # A well-formed DSML call keeps the exact base conversion path; only a
++        # blob carrying the plain/hybrid idiom is healed, with the tool schema
++        # supplying the parameter that a fused invoke's value belongs to and
++        # the types that plain tags omit.
++        if not _needs_heal(raw_args):
++            return super()._convert_args(raw_args, partial)
++        func_name = next(
++            (s.name for s in self._tool_slots if s.args == raw_args), None
++        )
++        healed = _heal_v41_params(raw_args, self._tools, func_name)
++        return _unwrap_wrapper_args(healed, self._tools, func_name)
+--- a/vllm/parser/engine/parser_engine_config.py
++++ b/vllm/parser/engine/parser_engine_config.py
+@@ -54,6 +54,14 @@
+     next_state: ParserState
+     events: tuple[EventType, ...] = field(default_factory=tuple)
+     skip_in_token_id_mode: bool = False
++    # Treat this transition as a provisional tool-call recovery path. The
++    # engine buffers its semantic events, validates the completed tool name
++    # through a parser-supplied callback, and commits only after the call ends.
++    provisional_tool_call: bool = False
++    # Commit a buffered provisional call at this transition. Recovery paths
++    # that leave tool arguments through any other transition are restored as
++    # ordinary text.
++    commit_provisional_tool_call: bool = False
+ 
+ 
+ @dataclass(frozen=True)
+--- a/vllm/parser/engine/streaming_parser_engine.py
++++ b/vllm/parser/engine/streaming_parser_engine.py
+@@ -5,7 +5,7 @@
+ 
+ from __future__ import annotations
+ 
+-from collections.abc import Sequence
++from collections.abc import Callable, Sequence
+ from dataclasses import dataclass
+ 
+ from vllm.parser.engine.events import EventType, SemanticEvent
+@@ -164,6 +164,19 @@
+             for (state, terminal), tr in config.transitions.items()
+             if state in self._TOOL_STATES and tr.next_state not in self._TOOL_STATES
+         )
++        # Upstream DeepSeek V4 keeps (TOOL_BETWEEN, TOOL_END) -> TOOL_BETWEEN;
++        # include those silent outer closers so provisional recovery swallows
++        # a stray closing wrapper after returning to CONTENT.
++        self._recovery_outer_closers: frozenset[str] = (
++            self._tool_exit_terminals
++            | frozenset(
++                terminal
++                for (state, terminal), tr in config.transitions.items()
++                if state == ParserState.TOOL_BETWEEN
++                and tr.next_state == ParserState.TOOL_BETWEEN
++                and not tr.events
++            )
++        )
+ 
+         self._reasoning_markup_terminals: frozenset[str] = (
+             self._compute_reasoning_markup_terminals()
+@@ -171,6 +184,11 @@
+ 
+         self.skip_tool_parsing = False
+         self.skip_reasoning_parsing = False
++        # Optional parser-owned callbacks for provisional tool-call recovery
++        # (survive reset across requests on the same parser instance).
++        self.recovery_tool_name_validator: Callable[[str], bool] | None = None
++        self.recovery_headless_enabled: bool = False
++        self.recovery_headless_tool_inferrer: Callable[[str], str | None] | None = None
+         self.reset(initial_state=initial_state)
+ 
+     @property
+@@ -220,6 +238,15 @@
+         self._message_header_buffer = ""
+         self._message_header_token_count = 0
+         self._in_skipped_tool_span = False
++        self._recovery_hold_active = False
++        self._recovery_hold_events: list[SemanticEvent] = []
++        self._recovery_hold_raw = ""
++        self._recovery_hold_token_count = 0
++        self._recovery_hold_name = ""
++        self._recovery_prior_state = self.state
++        self._recovery_prior_tool_index = -1
++        self._recovery_outer_closer_pending = False
++        self._recovery_headless = False
+         self._reset_args_state()
+         self._reset_json_collection_state()
+ 
+@@ -298,6 +325,9 @@
+ 
+         events.extend(self._process_lex_tokens(self._lexer.flush()))
+ 
++        if self._recovery_hold_active:
++            events.extend(self._abort_recovery_hold())
++
+         if self._args_buffer:
+             events.append(
+                 SemanticEvent(
+@@ -413,12 +443,30 @@
+     def _on_terminal(
+         self, terminal: str, value: str, token_count: int = 0
+     ) -> list[SemanticEvent]:
++        if (
++            self._recovery_outer_closer_pending
++            and self.state == ParserState.CONTENT
++            and terminal in self._recovery_outer_closers
++        ):
++            self._recovery_outer_closer_pending = False
++            return []
++
+         key = (self.state, terminal)
+         transition = self.config.transitions.get(key)
+ 
+         if transition is None:
++            # DROP_TERMINAL must never enter provisional recovery buffers.
+             if self._has_drops and terminal == DROP_TERMINAL:
+                 return []
++            if self._recovery_hold_active and self.state == ParserState.TOOL_NAME:
++                events = self._abort_recovery_hold()
++                events.extend(self._on_terminal(terminal, value, token_count))
++                return events
++            if self._recovery_hold_active and self.state == ParserState.TOOL_ARGS:
++                # DSML parameter closers are terminals with no state transition.
++                # During recovery they remain part of the candidate invoke and
++                # must stay buffered as arguments.
++                return self._emit_for_state(value, token_count)
+             # The projected skip state may not define the wrapper closer.
+             if self.skip_tool_parsing and terminal in self._tool_exit_terminals:
+                 self._in_skipped_tool_span = False
+@@ -485,6 +533,13 @@
+         return self._apply_transition(transition, value, token_count)
+ 
+     def _emit_for_state(self, text: str, token_count: int = 0) -> list[SemanticEvent]:
++        if self._recovery_hold_active:
++            return self._hold_recovery_text(text, token_count)
++        return self._emit_for_state_now(text, token_count)
++
++    def _emit_for_state_now(
++        self, text: str, token_count: int = 0
++    ) -> list[SemanticEvent]:
+         if self.state == ParserState.MESSAGE_HEADER:
+             self._message_header_buffer += text
+             self._message_header_token_count += token_count
+@@ -514,12 +569,144 @@
+             ]
+         return []
+ 
++    def _hold_recovery_text(
++        self, text: str, token_count: int = 0
++    ) -> list[SemanticEvent]:
++        self._recovery_hold_raw += text
++        self._recovery_hold_token_count += token_count
++
++        if self.state == ParserState.TOOL_NAME:
++            self._recovery_hold_name += text
++            # Tool names are expected to be compact. Avoid delaying an entire
++            # response if ordinary prose happens to quote an unterminated
++            # invoke marker.
++            if len(self._recovery_hold_name) > 256 or "\n" in self._recovery_hold_name:
++                return self._abort_recovery_hold()
++
++        self._recovery_hold_events.extend(self._emit_for_state_now(text, token_count))
++        return []
++
+     def _on_content(self, text: str, token_count: int = 0) -> list[SemanticEvent]:
+         if not text:
+             return []
+         return self._emit_for_state(text, token_count)
+ 
+     def _apply_transition(
++        self,
++        transition: Transition,
++        value: str,
++        token_count: int = 0,
++    ) -> list[SemanticEvent]:
++        if self._recovery_hold_active:
++            return self._advance_recovery_hold(transition, value, token_count)
++        if transition.provisional_tool_call:
++            if self.recovery_tool_name_validator is None:
++                return self._emit_for_state(value, token_count)
++            return self._begin_recovery_hold(transition, value, token_count)
++        if (
++            self._recovery_outer_closer_pending
++            and self.state == ParserState.CONTENT
++            and transition.next_state in self._TOOL_STATES
++        ):
++            self._recovery_outer_closer_pending = False
++        return self._run_transition(transition, value, token_count)
++
++    def _begin_recovery_hold(
++        self,
++        transition: Transition,
++        value: str,
++        token_count: int,
++    ) -> list[SemanticEvent]:
++        prior_state = self.state
++        prior_tool_index = self.tool_index
++        held_events = self._run_transition(transition, value, token_count)
++        self._recovery_hold_active = True
++        self._recovery_hold_events = held_events
++        self._recovery_hold_raw = value
++        self._recovery_hold_token_count = token_count
++        self._recovery_hold_name = ""
++        self._recovery_prior_state = prior_state
++        self._recovery_prior_tool_index = prior_tool_index
++        return []
++
++    def _advance_recovery_hold(
++        self,
++        transition: Transition,
++        value: str,
++        token_count: int,
++    ) -> list[SemanticEvent]:
++        self._recovery_hold_raw += value
++        self._recovery_hold_token_count += token_count
++
++        if self.state == ParserState.TOOL_NAME:
++            validator = self.recovery_tool_name_validator
++            if validator is None or not validator(self._recovery_hold_name):
++                if self.recovery_headless_enabled:
++                    return self._begin_headless_from_hold()
++                return self._abort_recovery_hold()
++            self._recovery_hold_events.extend(
++                self._run_transition(transition, value, token_count)
++            )
++            return []
++
++        if self.state == ParserState.TOOL_ARGS:
++            if not transition.commit_provisional_tool_call:
++                return self._abort_recovery_hold()
++            if self._recovery_headless:
++                inferrer = self.recovery_headless_tool_inferrer
++                if inferrer is None or inferrer(self._recovery_hold_raw) is None:
++                    # The parameters name no tool; restore the block as text
++                    # instead of committing a nameless call that would vanish.
++                    return self._abort_recovery_hold()
++            transition_events = self._run_transition(transition, value, token_count)
++            self._recovery_hold_events.extend(transition_events)
++            events = self._recovery_hold_events
++            self._clear_recovery_hold()
++            # A recovered invoke started outside a valid outer tool wrapper.
++            # Do not leave it in TOOL_BETWEEN: subsequent text is content, and
++            # a following bare invoke must enter the provisional path again.
++            self.state = ParserState.CONTENT
++            self._recovery_outer_closer_pending = True
++            return events
++
++        return self._abort_recovery_hold()
++
++    def _abort_recovery_hold(self) -> list[SemanticEvent]:
++        raw = self._recovery_hold_raw
++        token_count = self._recovery_hold_token_count
++        self.state = self._recovery_prior_state
++        self.tool_index = self._recovery_prior_tool_index
++        self._reset_args_state()
++        self._clear_recovery_hold()
++        return self._emit_for_state_now(raw, token_count)
++
++    def _begin_headless_from_hold(self) -> list[SemanticEvent]:
++        """Reinterpret a name-less provisional recovery as a headless call."""
++        self._recovery_hold_events = [
++            e for e in self._recovery_hold_events if e.type != EventType.TOOL_NAME
++        ]
++        self.state = ParserState.TOOL_ARGS
++        self._recovery_headless = True
++        self._recovery_hold_name = ""
++        if self._recovery_hold_raw:
++            self._recovery_hold_events.append(
++                SemanticEvent(
++                    EventType.ARG_VALUE_CHUNK,
++                    value=self._recovery_hold_raw,
++                    tool_index=self.tool_index,
++                )
++            )
++        return []
++
++    def _clear_recovery_hold(self) -> None:
++        self._recovery_hold_active = False
++        self._recovery_hold_events = []
++        self._recovery_hold_raw = ""
++        self._recovery_hold_token_count = 0
++        self._recovery_hold_name = ""
++        self._recovery_headless = False
++
++    def _run_transition(
+         self,
+         transition: Transition,
+         value: str,

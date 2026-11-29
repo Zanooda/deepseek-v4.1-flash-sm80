@@ -1,0 +1,365 @@
+--- a/vllm/model_executor/model_loader/weight_utils.py
++++ b/vllm/model_executor/model_loader/weight_utils.py
+@@ -1057,6 +1057,24 @@
+     threading.Thread(target=_run_prefetch, daemon=True).start()
+ 
+ 
++_SKIP_WEIGHT_NAMES: set[str] = set()
++
++
++def register_skip_weight_names(names: Iterable[str]) -> None:
++    """Register checkpoint tensor names that a model streams directly from disk
++    (e.g., giant Engram tables) so the generic safetensors iterator skips them
++    without materializing full-table host transients."""
++    _SKIP_WEIGHT_NAMES.update(names)
++
++
++def clear_skip_weight_names(names: Iterable[str] | None = None) -> None:
++    """Clear registered skip weight names (all, or a specific subset)."""
++    if names is None:
++        _SKIP_WEIGHT_NAMES.clear()
++    else:
++        _SKIP_WEIGHT_NAMES.difference_update(names)
++
++
+ def safetensors_weights_iterator(
+     hf_weights_files: list[str],
+     use_tqdm_on_load: bool,
+@@ -1157,7 +1175,9 @@
+             with open(st_file, "rb") as f:
+                 state_dict = load(f.read())
+             for name, param in state_dict.items():
+-                if not should_skip_weight(name, local_expert_ids):
++                if name not in _SKIP_WEIGHT_NAMES and not should_skip_weight(
++                    name, local_expert_ids
++                ):
+                     yield name, param
+         elif safetensors_load_strategy == "torchao":
+             # we can't load flattened torchao tensor subclasses directly into the model
+@@ -1174,7 +1194,9 @@
+             with safe_open(st_file, framework="pt") as f:
+                 state_dict = {}
+                 for name in f.keys():  # noqa: SIM118
+-                    if should_skip_weight(name, local_expert_ids):
++                    if name in _SKIP_WEIGHT_NAMES or should_skip_weight(
++                        name, local_expert_ids
++                    ):
+                         continue
+                     state_dict[name] = f.get_tensor(name)
+ 
+@@ -1192,7 +1214,9 @@
+         else:
+             with safe_open(st_file, framework="pt") as f:
+                 for name in f.keys():  # noqa: SIM118
+-                    if should_skip_weight(name, local_expert_ids):
++                    if name in _SKIP_WEIGHT_NAMES or should_skip_weight(
++                        name, local_expert_ids
++                    ):
+                         continue
+                     param = f.get_tensor(name)
+                     yield name, param
+--- a/vllm/models/deepseek_v41/common/engram.py
++++ b/vllm/models/deepseek_v41/common/engram.py
+@@ -17,12 +17,16 @@
+   which the runner reads from its device-resident token history.
+ """
+ 
++import concurrent.futures
+ import ctypes
++import json
+ import mmap
+ import os
+ import platform
++import struct
+ import sys
+ import tempfile
++import time
+ import weakref
+ from collections.abc import Callable
+ from contextlib import ExitStack
+@@ -991,6 +995,45 @@
+     return tensor
+ 
+ 
++def _locate_safetensors_tensor(
++    model_path: str,
++    tensor_name: str,
++    expected_shape: tuple[int, int],
++    allowed_dtypes: tuple[str, ...],
++) -> tuple[str, int]:
++    """Locate a 2-D 1-byte-per-element tensor inside a local sharded
++    safetensors checkpoint and return ``(shard_path, absolute_byte_offset)``."""
++    index_path = os.path.join(model_path, "model.safetensors.index.json")
++    with open(index_path, encoding="utf-8") as f:
++        weight_map = json.load(f)["weight_map"]
++    shard_rel = weight_map[tensor_name]
++    shard_path = os.path.join(model_path, shard_rel)
++    with open(shard_path, "rb") as f:
++        header_len_bytes = f.read(8)
++        if len(header_len_bytes) != 8:
++            raise EOFError(f"Truncated safetensors header length in {shard_path}")
++        (header_len,) = struct.unpack("<Q", header_len_bytes)
++        header = json.loads(f.read(header_len).decode("utf-8"))
++    info = header[tensor_name]
++    shape = tuple(info["shape"])
++    dtype = info["dtype"]
++    if shape != expected_shape:
++        raise ValueError(
++            f"Engram tensor {tensor_name} shape {shape} != expected {expected_shape}"
++        )
++    if dtype not in allowed_dtypes:
++        raise ValueError(
++            f"Engram tensor {tensor_name} dtype {dtype!r} not in {allowed_dtypes}"
++        )
++    start, end = info["data_offsets"]
++    expected_bytes = expected_shape[0] * expected_shape[1]
++    if end - start != expected_bytes:
++        raise ValueError(
++            f"Engram tensor {tensor_name} byte size {end - start} != {expected_bytes}"
++        )
++    return shard_path, 8 + header_len + start
++
++
+ class ParallelEngramEmbedding(nn.Module):
+     """Hash heads with FP8 or packed MXFP4 rows and per-block E8M0 scales.
+ 
+@@ -1006,6 +1049,7 @@
+     )
+     _shared_memory: DPSharedEngramStorage | None = None
+     _packed: torch.Tensor | None = None
++    _stream_fill: tuple[str, str] | None = None
+     packed_fp4: bool = False
+ 
+     def __init__(
+@@ -1018,6 +1062,7 @@
+         dp_shared_memory: bool = False,
+         use_thp: bool = False,
+         packed_fp4: bool = False,
++        hf_prefix: str | None = None,
+     ) -> None:
+         super().__init__()
+         assert head_sizes and all(size > 0 for size in head_sizes)
+@@ -1130,6 +1175,120 @@
+                     else "/dev/shm"
+                 ),
+             )
++        self._stream_fill = None
++        if (
++            hf_prefix is not None
++            and not self.weight.is_meta
++            and self._shared_memory is None
++            and self.peer_rows == 0
++        ):
++            import vllm.envs as envs
++
++            if envs.VLLM_DSV41_ENGRAM_STREAM_LOAD:
++                cfg = get_current_vllm_config()
++                model_path = cfg.model_config.model_weights or cfg.model_config.model
++                if os.path.isfile(
++                    os.path.join(model_path, "model.safetensors.index.json")
++                ):
++                    from vllm.model_executor.model_loader.weight_utils import (
++                        register_skip_weight_names,
++                    )
++
++                    register_skip_weight_names(
++                        (
++                            f"{hf_prefix}.embed.weight",
++                            f"{hf_prefix}.embed.scale",
++                        )
++                    )
++                    self._stream_fill = (model_path, hf_prefix)
++
++    @property
++    def needs_checkpoint_fill(self) -> bool:
++        return self._stream_fill is not None
++
++    def fill_from_checkpoint(
++        self, threads: int = 8, chunk_bytes: int = 256 << 20
++    ) -> None:
++        """Stream only this rank's contiguous row slice from local safetensors
++        shards straight into CPU pinned/THP memory or GPU HBM via a bounded
++        staging buffer, avoiding ~98 GiB per-rank host RAM transients."""
++        assert self._stream_fill is not None
++        if chunk_bytes <= 0:
++            raise ValueError("chunk_bytes must be positive")
++        model_path, hf_prefix = self._stream_fill
++        scale_dim = self.dim // self.block_size
++        weight_dtypes = ("U8", "I8") if self.packed_fp4 else ("F8_E4M3", "U8")
++        scale_dtypes = ("F8_E8M0", "U8")
++        t0 = time.perf_counter()
++        for suffix, param, width, dtypes in (
++            ("weight", self.weight, self.row_bytes, weight_dtypes),
++            ("scale", self.weight_scale_inv, scale_dim, scale_dtypes),
++        ):
++            key = f"{hf_prefix}.embed.{suffix}"
++            path, base = _locate_safetensors_tensor(
++                model_path, key, (self.num_embeddings, width), dtypes
++            )
++            target = param.data.view(torch.uint8).reshape(-1)
++            nbytes = target.numel()
++            if nbytes != self.part_num_embeddings * width:
++                raise ValueError(
++                    f"Engram shard {key} nbytes {nbytes} != "
++                    f"{self.part_num_embeddings * width}"
++                )
++            start = base + self.vocab_start_idx * width
++            step = chunk_bytes
++            fd = os.open(path, os.O_RDONLY)
++            try:
++                if target.is_cuda:
++                    staging = torch.empty(
++                        min(step, nbytes),
++                        dtype=torch.uint8,
++                        device="cpu",
++                        pin_memory=True,
++                    )
++                    view = memoryview(staging.numpy())
++                    for off in range(0, nbytes, step):
++                        size = min(step, nbytes - off)
++                        pos = 0
++                        while pos < size:
++                            count = os.preadv(fd, [view[pos:size]], start + off + pos)
++                            if count == 0:
++                                raise EOFError(f"Short Engram read in {path}")
++                            pos += count
++                        target[off : off + size].copy_(staging[:size])
++                else:
++                    dst = target.numpy()
++
++                    def _read_chunk(
++                        off: int,
++                        _fd: int = fd,
++                        _dst: np.ndarray = dst,
++                        _step: int = step,
++                        _nbytes: int = nbytes,
++                        _start: int = start,
++                        _path: str = path,
++                    ) -> None:
++                        end = min(off + _step, _nbytes)
++                        view = memoryview(_dst)[off:end]
++                        pos = 0
++                        while pos < end - off:
++                            count = os.preadv(_fd, [view[pos:]], _start + off + pos)
++                            if count == 0:
++                                raise EOFError(f"Short Engram read in {_path}")
++                            pos += count
++
++                    with concurrent.futures.ThreadPoolExecutor(threads) as pool:
++                        list(pool.map(_read_chunk, range(0, nbytes, step)))
++            finally:
++                os.close(fd)
++        self._stream_fill = None
++        logger.info(
++            "Engram table %s: %.2f GiB streamed directly into %s in %.1f s",
++            hf_prefix,
++            (self.weight.numel() + self.weight_scale_inv.numel()) / 1024**3,
++            "GPU" if self.weight.is_cuda else "pinned host",
++            time.perf_counter() - t0,
++        )
+ 
+     def _get_shard_info(self) -> tuple[int, int]:
+         if self.dp_size == 1:
+@@ -1723,7 +1882,7 @@
+         # Named ``embed_tokens`` so the checkpoint's ``engram.embed.weight``
+         # survives the mapper's ``embed.weight`` -> ``embed_tokens.weight``
+         # suffix rule.
+-        self.embed_tokens = self._create_embedding(layout, layer_hash_index)
++        self.embed_tokens = self._create_embedding(layout, layer_hash_index, prefix)
+         n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
+         self.wkv = self._create_wkv(
+             n_hash_cols * layout.head_dim, quant_config, f"{prefix}.wkv"
+@@ -1757,18 +1916,37 @@
+         )
+ 
+     def _create_embedding(
+-        self, layout: EngramLayout, layer_hash_index: int
++        self,
++        layout: EngramLayout,
++        layer_hash_index: int,
++        prefix: str = "",
+     ) -> ParallelEngramEmbedding:
++        import vllm.envs as envs
++
+         engram_config = get_current_vllm_config().engram_config
+         assert engram_config is not None
++        hf_prefix = f"layers.{prefix.split('layers.', 1)[1]}" if "layers." in prefix else None
++        cpu_offload = engram_config.cpu_offload
++        gpu_layers_raw = envs.VLLM_DSV41_ENGRAM_GPU_LAYERS or ""
++        if hf_prefix is not None and gpu_layers_raw:
++            gpu_layers = {s.strip() for s in gpu_layers_raw.split(",") if s.strip()}
++            if any(hf_prefix == f"layers.{lid}.engram" for lid in gpu_layers):
++                cpu_offload = False
++                logger.info(
++                    "Engram %s: promoting native table to GPU "
++                    "(VLLM_DSV41_ENGRAM_GPU_LAYERS=%s)",
++                    hf_prefix,
++                    gpu_layers_raw,
++                )
+         return ParallelEngramEmbedding(
+             layout.num_embeddings[layer_hash_index],
+             layout.head_dim,
+             tuple(size for order in layout.primes[layer_hash_index] for size in order),
+-            cpu_offload=engram_config.cpu_offload,
+-            dp_shared_memory=bool(engram_config.dp_shared_memory),
+-            use_thp=engram_config.use_thp,
++            cpu_offload=cpu_offload,
++            dp_shared_memory=bool(engram_config.dp_shared_memory) and cpu_offload,
++            use_thp=engram_config.use_thp and cpu_offload,
+             packed_fp4=layout.packed_fp4,
++            hf_prefix=hf_prefix,
+         )
+ 
+     def _init_staging(self, max_tokens: int, head_dim: int) -> None:
+--- a/vllm/models/deepseek_v41/nvidia/model.py
++++ b/vllm/models/deepseek_v41/nvidia/model.py
+@@ -1775,6 +1775,21 @@
+             num_redundant_experts=first_layer.ffn.n_redundant_experts,
+         )
+ 
++    def fill_engram_from_checkpoint(self, param_prefix: str = "model") -> set[str]:
++        """Stream any Engram tables skipped by the generic safetensors loader
++        directly from local checkpoint shards without full-table host RAM
++        transients, returning the loaded parameter names."""
++        loaded: set[str] = set()
++        for layer_idx in range(self.start_layer, self.end_layer):
++            layer = self.layers[layer_idx]
++            engram = getattr(layer, "engram", None)
++            if engram is not None and engram.embed_tokens.needs_checkpoint_fill:
++                engram.embed_tokens.fill_from_checkpoint()
++                base = f"{param_prefix}.layers.{layer_idx}.engram.embed_tokens"
++                loaded.add(f"{base}.weight")
++                loaded.add(f"{base}.weight_scale_inv")
++        return loaded
++
+     def finalize_mhc_broadcast_weights(self) -> None:
+         if not get_pp_group().is_first_rank or self.start_layer >= self.end_layer:
+             return
+@@ -2036,7 +2051,9 @@
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+         loader = AutoWeightsLoader(self)
+-        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
++        loaded = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
++        loaded.update(self.model.fill_engram_from_checkpoint("model"))
++        return loaded
+ 
+     def process_weights_after_loading(self) -> None:
+         self.model.finalize_mhc_broadcast_weights()
+--- a/vllm/models/deepseek_v41/nvidia/vl_model.py
++++ b/vllm/models/deepseek_v41/nvidia/vl_model.py
+@@ -332,7 +332,13 @@
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+         loader = AutoWeightsLoader(self)
+-        return loader.load_weights(self.hf_to_vllm_mapper.apply(weights))
++        loaded = loader.load_weights(self.hf_to_vllm_mapper.apply(weights))
++        loaded.update(
++            self.language_model.model.fill_engram_from_checkpoint(
++                "language_model.model"
++            )
++        )
++        return loaded
+ 
+     def get_mm_mapping(self) -> MultiModelKeys:
+         """Get the module prefixes in the multimodal model."""
