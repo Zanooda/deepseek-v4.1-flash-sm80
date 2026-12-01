@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash on 8× CMP 170HX (SM80, PCIe Gen4 / BAR1 P2P)
 
-High-throughput serving setup for unmodified native **DeepSeek-V4.1-Flash-1017** weights on **8× NVIDIA CMP 170HX (80 GiB, SM80)** using the **prebuilt official upstream vLLM nightly Docker image** (`vllm/vllm-openai:nightly-87d2ad0e7e80d84105cc927efe0e1af77fd1c70c`, PR #66497 native SM80 CuTe DSL backend) plus **7 minimal Python overlay patches** (`16` bind-mounted `.py` files, **zero local CUDA compilation**).
+High-throughput serving setup for unmodified native **DeepSeek-V4.1-Flash-1017** weights on **8× NVIDIA CMP 170HX (80 GiB, SM80)** using the **prebuilt official upstream vLLM nightly Docker image** (`vllm/vllm-openai:nightly-87d2ad0e7e80d84105cc927efe0e1af77fd1c70c`, PR #66497 native SM80 CuTe DSL backend) plus **7 minimal Python overlay patches** (`18` bind-mounted `.py` files, **zero local CUDA compilation**).
 
 > **Hardware Note:** This setup has been tested on **8× fully unlocked CMP 170HX** cards running on **PCIe 4.0 x16** with **80 GB VRAM** and **full SM unlock** each (BAR1 P2P enabled).
 >
@@ -121,10 +121,10 @@ python3 bench/profile_pp_decode.py --concurrency 2
 4. **`0004-scheduler-adaptive-spread-decode-and-mixed-prefill.patch`** — Fair adaptive LRU `VLLM_DSV41_SPREAD_DECODE` (`ceil(C / pp_size)` fills both PP stages across `C=2..16`) and `VLLM_DSV41_MIXED_PREFILL_TOKENS=512` to keep decode responsive during large prefills.
 5. **`0005-sm80-pp-relay-and-adaptive-verify.patch`** — Fixes `PipelineRelay` on SM80 to use 68 B MXFP4 `AmpereIndexerCache` (for asymmetric plain PP splits) and enables `AmpereIndexerBackend.supports_device_cpu_query_lens_mismatch()` for TP8 adaptive verification.
 6. **`0006-fix-pp2-decoder-replay-at-stage-start.patch`** — Fixes an upstream vLLM `PP=2 (20,20)` startup bug where PP1 starts right at `decoder_replay_start == 20` (`_run_layers(range(20, 20))` empty-range `residual is None` assertion and `write_kv` mHC pre-delayed path).
-7. **`0007-parser-malformed-tool-call-recovery.patch`** — Ports DeepSeek-V4 / V4.1 malformed tool-call recovery onto the upstream parser engine: declared-tool-gated provisional recovery, invoke-end commit & trailing-content preservation, special-token stripping before recovery buffering, near-miss V4.1 wrapper spellings (`<｜DSML｜calls>`, `<｜DSML｜_calls>`), hybrid Anthropic-XML & fused-parameter healing, and headless tool-call inference from declared parameter schemas.
+7. **`0007-parser-malformed-tool-call-recovery.patch`** — Ports DeepSeek-V4 / V4.1 malformed tool-call recovery and streaming stability fixes onto the upstream parser engine: declared-tool-gated provisional recovery, invoke-end commit & trailing-content preservation, special-token stripping before recovery buffering, near-miss V4.1 wrapper spellings (`<｜DSML｜calls>`, `<｜DSML｜_calls>`), hybrid Anthropic-XML & plain `</parameter>` / fused-parameter healing, headless tool-call inference from declared parameter schemas, PR #62259 + #48007 unclosed/truncated DSML recovery on stream finish, PR #70619 incremental nullable-string streaming, streaming repeated-key JSON self-healing, and malformed `TOOL_PREAMBLE` text preservation (#62051).
 
 ## Verification Tools
 
-- `tests/test_overlay_cpu.py` & `tests/test_parser_recovery.py` — CPU-only `pytest` suites verifying all 16 overlay files and patches (including malformed tool-call recovery) inside the pinned Docker image.
+- `tests/test_overlay_cpu.py` & `tests/test_parser_recovery.py` — CPU-only `pytest` suites verifying all 18 overlay files and patches (including malformed tool-call recovery and streaming edge cases) inside the pinned Docker image.
 - `tests/verify_pcie_p2p_stress.py` — Optional 10,000-replay CUDA-graph stress test for `AmpereAllReduce` + `AmpereAllGather` over PCIe BAR1 P2P (run only when serving is stopped).
 - `bench/profile_pp_decode.py` — Stdlib-only bounded torch profiler capture + PP0/PP1 wall-clock overlap and stream-collision analyzer.

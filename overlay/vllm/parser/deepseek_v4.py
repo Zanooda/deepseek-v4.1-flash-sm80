@@ -129,10 +129,19 @@ def _dsml_arg_converter(
         if open_param:
             name, is_str, value, _ = open_param
             if is_str == "true":
-                params[name] = value
-            else:
+                params.setdefault(name, value)
+            elif name not in params:
                 with contextlib.suppress(json.JSONDecodeError, ValueError):
                     params[name] = json.loads(value)
+    elif open_param := _match_open_param(
+        raw_args, last_end, partial_param_re, param_start
+    ):
+        name, is_str, value, _ = open_param
+        if name not in params:
+            if is_str != "true":
+                with contextlib.suppress(json.JSONDecodeError, ValueError):
+                    value = json.loads(value)
+            params[name] = value
 
     return json.dumps(params, ensure_ascii=False)
 
@@ -152,6 +161,7 @@ def _dsml_arg_value_extender(
     partial_param_re: re.Pattern = _PARTIAL_PARAM_RE,
     param_start: str = DSML_PARAM_START,
     param_close: str = DSML_PARAM_CLOSE,
+    extra_stop_tags: tuple[str, ...] = (),
 ) -> ArgValueExtender | None:
     # ``arg_structural_chars`` skips every delta without ``>``, so a long
     # string value would wait for its closing tag. Extend the open trailing
@@ -171,17 +181,20 @@ def _dsml_arg_value_extender(
     name, is_str, value, held_back = open_param
     if name in names or held_back:
         return None
+    if any(tag in value for tag in extra_stop_tags):
+        return None
     streams = is_str == "true"
     if not streams and not _cannot_start_json(value):
         return None
 
-    keep = max(len(param_start), len(param_close)) - 1
+    stop_tags = (param_start, param_close, *extra_stop_tags)
+    keep = max(len(tag) for tag in stop_tags) - 1
     tail = raw_args[-keep:]
 
     def extend(delta: str) -> str | None:
         nonlocal tail
         text = tail + delta
-        if param_start in text or param_close in text:
+        if any(tag in text for tag in stop_tags):
             return None
         tail = text[-keep:]
         if not streams:
@@ -276,6 +289,13 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
             (ParserState.TOOL_PREAMBLE, "INVOKE_PREFIX"): Transition(
                 ParserState.TOOL_NAME,
                 (EventType.TOOL_CALL_START,),
+            ),
+            # A malformed `<｜DSML｜ calls>...</｜DSML｜ calls>` block with no
+            # invoke exits back to CONTENT so non-whitespace inner text is
+            # preserved instead of silently dropped (#62051).
+            (ParserState.TOOL_PREAMBLE, "TOOL_END"): Transition(
+                ParserState.CONTENT,
+                (),
             ),
             # DeepSeek V4/V4.1 can intermittently omit or corrupt the outer
             # DSML wrapper while still emitting a complete invoke. Hold this

@@ -60,10 +60,12 @@ _HEAL_OPEN = re.compile(
 )
 _HEAL_CLOSE = re.compile(r"</(?:｜DSML｜ )?parameter>")
 _HEAL_INVOKE_CLOSE = re.compile(r"</(?:｜DSML｜ )?(?:invoke|calls|function_calls)>")
-# A plain (non-DSML) ``<parameter …>``/``<invoke …>`` open is the signature of
-# the hybrid idiom. The negative lookahead keeps a well-formed DSML open
-# (``<｜DSML｜ parameter …>``) from matching.
+# A plain (non-DSML) ``<parameter …>``/``<invoke …>`` open or plain
+# ``</parameter>`` close is the signature of the hybrid idiom. The negative
+# lookahead keeps a well-formed DSML open (``<｜DSML｜ parameter …>``) from
+# matching.
 _HEAL_PLAIN_OPEN = re.compile(r'<(?!｜DSML｜ )(?:parameter|invoke)\s+name="')
+_HEAL_PLAIN_CLOSE = re.compile(r"</parameter>")
 
 
 def _needs_heal(raw_args: str) -> bool:
@@ -72,7 +74,7 @@ def _needs_heal(raw_args: str) -> bool:
     Well-formed DSML arguments never match, so a correct call keeps the exact
     existing conversion path.
     """
-    if _HEAL_PLAIN_OPEN.search(raw_args):
+    if _HEAL_PLAIN_OPEN.search(raw_args) or _HEAL_PLAIN_CLOSE.search(raw_args):
         return True
     # A leading value with no open before its close is the fused-invoke case
     # (``<parameter name="bash">COMMAND</…parameter>``): the opener was
@@ -250,6 +252,7 @@ def deepseek_v41_config(thinking: bool = False) -> ParserEngineConfig:
             partial_param_re=_PARTIAL_PARAM_RE,
             param_start=DSML_PARAM_START,
             param_close=DSML_PARAM_CLOSE,
+            extra_stop_tags=("</parameter>",),
         ),
     )
 
@@ -285,7 +288,9 @@ class DeepSeekV41Parser(DeepSeekV4Parser):
         if not _needs_heal(raw_args):
             return super()._convert_args(raw_args, partial)
         func_name = next(
-            (s.name for s in self._tool_slots if s.args == raw_args), None
+            (s.name for s in self._tool_slots if s.args == raw_args and s.name), None
         )
+        if not func_name:
+            func_name = self._infer_headless_tool(raw_args)
         healed = _heal_v41_params(raw_args, self._tools, func_name)
         return _unwrap_wrapper_args(healed, self._tools, func_name)

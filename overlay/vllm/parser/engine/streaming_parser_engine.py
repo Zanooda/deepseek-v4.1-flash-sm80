@@ -237,6 +237,8 @@ class StreamingParserEngine:
         self._lexer.reset()
         self._message_header_buffer = ""
         self._message_header_token_count = 0
+        self._preamble_buffer = ""
+        self._preamble_token_count = 0
         self._in_skipped_tool_span = False
         self._recovery_hold_active = False
         self._recovery_hold_events: list[SemanticEvent] = []
@@ -345,6 +347,18 @@ class StreamingParserEngine:
             ParserState.TOOL_NAME,
             ParserState.TOOL_BETWEEN,
         ):
+            if self.state == ParserState.TOOL_PREAMBLE and self._preamble_buffer:
+                if self._preamble_buffer.strip():
+                    events.append(
+                        SemanticEvent(
+                            EventType.TEXT_CHUNK,
+                            value=self._preamble_buffer,
+                            tool_index=self.tool_index,
+                            token_count=self._preamble_token_count,
+                        )
+                    )
+                self._preamble_buffer = ""
+                self._preamble_token_count = 0
             # In collection mode a closed element has already emitted its
             # TOOL_CALL_END; only a truncated (still-open) element needs one.
             end_open_call = (
@@ -357,6 +371,7 @@ class StreamingParserEngine:
                     SemanticEvent(
                         EventType.TOOL_CALL_END,
                         tool_index=self.tool_index,
+                        truncated=True,
                     )
                 )
             self.state = ParserState.CONTENT
@@ -543,6 +558,13 @@ class StreamingParserEngine:
         if self.state == ParserState.MESSAGE_HEADER:
             self._message_header_buffer += text
             self._message_header_token_count += token_count
+            return []
+        if (
+            self.state == ParserState.TOOL_PREAMBLE
+            and ParserState.TOOL_PREAMBLE not in self.config.content_events
+        ):
+            self._preamble_buffer += text
+            self._preamble_token_count += token_count
             return []
         if self.state == ParserState.TOOL_ARGS:
             if self.config.tool_call_body_collection is not None:
@@ -736,6 +758,23 @@ class StreamingParserEngine:
             message_header_token_count = self._message_header_token_count
             self._message_header_buffer = ""
             self._message_header_token_count = 0
+        elif previous_state == ParserState.TOOL_PREAMBLE:
+            preamble_buf = self._preamble_buffer
+            preamble_toks = self._preamble_token_count
+            self._preamble_buffer = ""
+            self._preamble_token_count = 0
+            if (
+                transition.next_state == ParserState.CONTENT
+                and preamble_buf.strip()
+            ):
+                events.append(
+                    SemanticEvent(
+                        EventType.TEXT_CHUNK,
+                        value=preamble_buf,
+                        tool_index=self.tool_index,
+                        token_count=preamble_toks,
+                    )
+                )
 
         self.state = transition.next_state
 

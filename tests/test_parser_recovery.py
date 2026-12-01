@@ -338,3 +338,205 @@ def test_unidentifiable_headless_block_is_restored_as_text():
     res = parser.extract_tool_calls(text, req)
     assert res.tools_called is False
     assert "shared" in (res.content or "")
+
+
+# ---------------------------------------------------------------------------
+# 5. Streaming repeated-key self-heal, truncation (#62259/#48007), plain close,
+#    malformed TOOL_PREAMBLE (#62051), and nullable-string streaming (#70619)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("chunk_size", [1, 3, 7, 19])
+def test_streaming_repeated_closed_key_self_heals_valid_json(chunk_size):
+    todo = _make_tool(
+        "todo",
+        {
+            "op": {"type": "string", "enum": ["init", "start", "done"]},
+            "i": {"type": "string"},
+            "items": {"type": "array", "items": {"type": "string"}},
+        },
+        required=["op", "i"],
+    )
+    req = _make_req(tools=[todo])
+    parser = DeepSeekV41Parser(_make_tokenizer(), tools=[todo], chat_template_kwargs={"thinking": False})
+
+    # Repeated string key `op` (model corrects its first value on a second tag)
+    text1 = (
+        f"{DSML_TOOL_START}\n"
+        f'{DSML_INVOKE_PREFIX}todo">\n'
+        f'{DSML_PARAM_START} name="op" string="true">Prepare build steps{DSML_PARAM_CLOSE}\n'
+        f'{DSML_PARAM_START} name="op" string="true">init{DSML_PARAM_CLOSE}\n'
+        f'{DSML_PARAM_START} name="i" string="true">Init{DSML_PARAM_CLOSE}\n'
+        f"{DSML_INVOKE_END}\n{DSML_TOOL_END}"
+    )
+    _content, calls = _stream_extract(parser, text1, req, chunk_size=chunk_size)
+    assert len(calls) == 1
+    assert calls[0]["name"] == "todo"
+    assert json.loads(calls[0]["arguments"]) == {"op": "init", "i": "Init"}
+
+    # Repeated `op` after non-string `items`
+    parser2 = DeepSeekV41Parser(_make_tokenizer(), tools=[todo], chat_template_kwargs={"thinking": False})
+    text2 = (
+        f"{DSML_TOOL_START}\n"
+        f'{DSML_INVOKE_PREFIX}todo">\n'
+        f'{DSML_PARAM_START} name="op" string="true">Update configuration{DSML_PARAM_CLOSE}\n'
+        f'{DSML_PARAM_START} name="items" string="false">["a", "b"]{DSML_PARAM_CLOSE}\n'
+        f'{DSML_PARAM_START} name="op" string="true">init{DSML_PARAM_CLOSE}\n'
+        f"{DSML_INVOKE_END}\n{DSML_TOOL_END}"
+    )
+    _content2, calls2 = _stream_extract(parser2, text2, req, chunk_size=chunk_size)
+    assert len(calls2) == 1
+    assert calls2[0]["name"] == "todo"
+    assert json.loads(calls2[0]["arguments"]) == {"op": "init", "items": ["a", "b"]}
+
+
+@pytest.mark.parametrize("chunk_size", [1, 4, 11])
+def test_truncated_and_unclosed_dsml_param_produces_valid_json(chunk_size):
+    respond = _make_tool(
+        "respond",
+        {"title": {"type": "string"}, "summary": {"type": "string"}},
+        required=["title", "summary"],
+    )
+    req = _make_req(tools=[respond])
+
+    # Case A: max_tokens cutoff mid-string (no </parameter>, no </invoke>)
+    truncated = (
+        f"{DSML_TOOL_START}\n"
+        f'{DSML_INVOKE_PREFIX}respond">\n'
+        f'{DSML_PARAM_START} name="title" string="true">TCP Handshake{DSML_PARAM_CLOSE}\n'
+        f'{DSML_PARAM_START} name="summary" string="true">Step 1: SYN, Step 2: SYN-ACK'
+    )
+    p_stream = DeepSeekV41Parser(_make_tokenizer(), tools=[respond], chat_template_kwargs={"thinking": False})
+    _content, calls = _stream_extract(p_stream, truncated, req, chunk_size=chunk_size)
+    assert len(calls) == 1
+    assert json.loads(calls[0]["arguments"]) == {
+        "title": "TCP Handshake",
+        "summary": "Step 1: SYN, Step 2: SYN-ACK",
+    }
+
+    p_nonstream = DeepSeekV41Parser(_make_tokenizer(), tools=[respond], chat_template_kwargs={"thinking": False})
+    res = p_nonstream.extract_tool_calls(truncated, req)
+    assert res.tools_called is True
+    assert json.loads(res.tool_calls[0].function.arguments) == {
+        "title": "TCP Handshake",
+        "summary": "Step 1: SYN, Step 2: SYN-ACK",
+    }
+
+    # Case B: model omits </｜DSML｜ parameter> right before </｜DSML｜ invoke>
+    omitted_close = (
+        f"{DSML_TOOL_START}\n"
+        f'{DSML_INVOKE_PREFIX}respond">\n'
+        f'{DSML_PARAM_START} name="title" string="true">Short Title'
+        f"{DSML_INVOKE_END}\n{DSML_TOOL_END}"
+    )
+    p_stream2 = DeepSeekV41Parser(_make_tokenizer(), tools=[respond], chat_template_kwargs={"thinking": False})
+    _c2, calls2 = _stream_extract(p_stream2, omitted_close, req, chunk_size=chunk_size)
+    assert len(calls2) == 1
+    assert json.loads(calls2[0]["arguments"]) == {"title": "Short Title"}
+
+    p_ns2 = DeepSeekV41Parser(_make_tokenizer(), tools=[respond], chat_template_kwargs={"thinking": False})
+    res2 = p_ns2.extract_tool_calls(omitted_close, req)
+    assert res2.tools_called is True
+    assert json.loads(res2.tool_calls[0].function.arguments) == {"title": "Short Title"}
+
+
+@pytest.mark.parametrize("chunk_size", [1, 5, 13])
+def test_plain_parameter_close_after_dsml_open_does_not_leak(chunk_size):
+    todo = _make_tool("todo", {"op": {"type": "string"}, "i": {"type": "string"}})
+    req = _make_req(tools=[todo])
+    text = (
+        f"{DSML_TOOL_START}\n"
+        f'{DSML_INVOKE_PREFIX}todo">\n'
+        f'{DSML_PARAM_START} name="op" string="true">init</parameter>\n'
+        f'{DSML_PARAM_START} name="i" string="true">Init{DSML_PARAM_CLOSE}\n'
+        f"{DSML_INVOKE_END}\n{DSML_TOOL_END}"
+    )
+    p_stream = DeepSeekV41Parser(_make_tokenizer(), tools=[todo], chat_template_kwargs={"thinking": False})
+    _content, calls = _stream_extract(p_stream, text, req, chunk_size=chunk_size)
+    assert len(calls) == 1
+    assert json.loads(calls[0]["arguments"]) == {"op": "init", "i": "Init"}
+
+    p_ns = DeepSeekV41Parser(_make_tokenizer(), tools=[todo], chat_template_kwargs={"thinking": False})
+    res = p_ns.extract_tool_calls(text, req)
+    assert res.tools_called is True
+    assert json.loads(res.tool_calls[0].function.arguments) == {"op": "init", "i": "Init"}
+
+
+@pytest.mark.parametrize("chunk_size", [3, 11])
+def test_malformed_tool_preamble_preserves_inner_text_and_ignores_empty_wrapper(chunk_size):
+    tool = _make_tool("WebFetch", {"url": {"type": "string"}})
+    req = _make_req(tools=[tool])
+
+    # Issue #62051 row 1: block with no invoke must not drop inner text
+    malformed = f"Hi\n\n{DSML_TOOL_START}\n<url>https://x.com</url>\n{DSML_TOOL_END}\nDone."
+    p_s = DeepSeekV41Parser(_make_tokenizer(), tools=[tool], chat_template_kwargs={"thinking": False})
+    content, calls = _stream_extract(p_s, malformed, req, chunk_size=chunk_size)
+    assert calls == []
+    assert "Hi" in content
+    assert "<url>https://x.com</url>" in content
+    assert "Done." in content
+
+    p_ns = DeepSeekV41Parser(_make_tokenizer(), tools=[tool], chat_template_kwargs={"thinking": False})
+    res = p_ns.extract_tool_calls(malformed, req)
+    assert res.tools_called is False
+    assert "<url>https://x.com</url>" in (res.content or "")
+    assert "Done." in (res.content or "")
+
+    # Empty whitespace-only wrapper still produces no spurious content
+    empty_wrap = f"{DSML_TOOL_START}\n   \n{DSML_TOOL_END}"
+    p_empty = DeepSeekV41Parser(_make_tokenizer(), tools=[tool], chat_template_kwargs={"thinking": False})
+    res_empty = p_empty.extract_tool_calls(empty_wrap, req)
+    assert res_empty.tools_called is False
+    assert not (res_empty.content or "").strip()
+
+
+@pytest.mark.parametrize(
+    "schema_prop",
+    [
+        {"type": ["string", "null"]},
+        {"anyOf": [{"type": "string"}, {"type": "null"}]},
+    ],
+)
+def test_nullable_string_argument_streams_incrementally(schema_prop):
+    tool = _make_tool("write_file", {"note": schema_prop}, required=["note"])
+    req = _make_req(tools=[tool])
+
+    # Long string starting with 'nullable...' must stream in multiple chunks before close
+    body = "nullable-" + ("abcdefghij" * 20)
+    text = (
+        f"{DSML_TOOL_START}\n"
+        f'{DSML_INVOKE_PREFIX}write_file">\n'
+        f'{DSML_PARAM_START} name="note" string="true">{body}{DSML_PARAM_CLOSE}\n'
+        f"{DSML_INVOKE_END}\n{DSML_TOOL_END}"
+    )
+    parser = DeepSeekV41Parser(_make_tokenizer(), tools=[tool], chat_template_kwargs={"thinking": False})
+    arg_chunks = []
+    prev = ""
+    for i in range(0, len(text), 4):
+        delta = text[i : i + 4]
+        cur = prev + delta
+        dm = parser.extract_tool_calls_streaming(prev, cur, delta, [], [], [], req)
+        prev = cur
+        if dm and dm.tool_calls:
+            for tc in dm.tool_calls:
+                if tc.function and tc.function.arguments:
+                    arg_chunks.append(tc.function.arguments)
+    fin = parser.finish_streaming()
+    if fin and fin.tool_calls:
+        for tc in fin.tool_calls:
+            if tc.function and tc.function.arguments:
+                arg_chunks.append(tc.function.arguments)
+
+    assert len(arg_chunks) > 10, f"Expected incremental streaming, got {len(arg_chunks)} chunks"
+    assert json.loads("".join(arg_chunks)) == {"note": body}
+
+    # Exact literal "null" still coerces to JSON null
+    text_null = (
+        f"{DSML_TOOL_START}\n"
+        f'{DSML_INVOKE_PREFIX}write_file">\n'
+        f'{DSML_PARAM_START} name="note" string="false">null{DSML_PARAM_CLOSE}\n'
+        f"{DSML_INVOKE_END}\n{DSML_TOOL_END}"
+    )
+    p_null = DeepSeekV41Parser(_make_tokenizer(), tools=[tool], chat_template_kwargs={"thinking": False})
+    _c, calls_null = _stream_extract(p_null, text_null, req, chunk_size=3)
+    assert len(calls_null) == 1
+    assert json.loads(calls_null[0]["arguments"]) == {"note": None}

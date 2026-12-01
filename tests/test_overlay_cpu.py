@@ -39,6 +39,8 @@ OVERLAY_FILES = [
     "vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/indexer_metadata.py",
     "vllm/parser/deepseek_v4.py",
     "vllm/parser/deepseek_v41.py",
+    "vllm/parser/engine/events.py",
+    "vllm/parser/engine/parser_engine.py",
     "vllm/parser/engine/parser_engine_config.py",
     "vllm/parser/engine/streaming_parser_engine.py",
     "vllm/v1/core/sched/scheduler.py",
